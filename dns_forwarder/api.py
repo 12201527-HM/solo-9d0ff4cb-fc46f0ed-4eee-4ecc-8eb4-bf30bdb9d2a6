@@ -138,6 +138,8 @@ def create_app(rules: RuleStore, forwarder: DNSForwarder) -> FastAPI:
             stale_replies_discarded=s.stale_replies_discarded,
             servfail_responses=s.servfail_responses,
             upstream_timeouts=s.upstream_timeouts,
+            upstream_tc_not_cached=s.upstream_tc_not_cached,
+            truncated_responses=s.truncated_responses,
             in_flight=len(fwd.inflight),
             cache_entries=len(fwd.cache),
             upstreams=dict(store.matcher().suffix_upstreams)

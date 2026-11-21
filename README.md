@@ -33,6 +33,10 @@
 | 最长后缀匹配，无匹配走默认上游 | `dns_forwarder/rules.py` 的 `Matcher.match`，规则不可变快照 + 单调版本号 |
 | 按 TTL 缓存 A 答复 | 取应答区最小 TTL；命中缓存时按已存放时间递减所有 RR 的 TTL（跳过 EDNS OPT） |
 | 缓存带 SOA 的 NXDOMAIN | RFC 2308：负向 TTL = min(SOA RR TTL, SOA MINIMUM)；无 SOA 的 NXDOMAIN、NODATA、SERVFAIL、TTL=0 一律不缓存 |
+| 不同接收上限共用一份完整缓存 | 缓存只存**完整**答复（剥离 OPT）；每次响应按当前请求的 EDNS 载荷上限现配，见 `dns_forwarder/edns.py` |
+| 无 EDNS 按 512、声明 <512 也按 512 | `client_capabilities`：无 OPT 即 512 且响应不带 OPT；有 OPT 取 `max(512, udp_len)` |
+| 完整答复放不下 → 可解析 TC | `fit_to_client` 先丢 authority/非 OPT 附加区，再逐条删 answer RR，保留 question、整 RR 边界，置 TC；缓存字节保持完整 |
+| 上游 TC 只回当前终端、不入缓存 | `cache.store` 拒绝任何 `TC=1` 答复；转发给请求者（仍按其上限裁剪），计数 `upstream_tc_not_cached`，绝不顶掉已有完整条目 |
 | 改规则不等上游、立即生效 | `PUT/POST/DELETE /rules` 在规则锁内同步执行 diff，立即返回失效/改投计数 |
 | 改走其他上游的域名立即停用旧缓存 | diff 对比每个缓存条目“产生它的上游”与新规则选出的上游，不同即驱逐；上游未变的条目保留原过期时间 |
 | 在途查询随即改投新上游 | 取消当前 attempt 任务并关闭其 socket，loop 任务按新规则重选上游重新发起 |
@@ -51,11 +55,23 @@
 | GET | `/cache` | 缓存条目与剩余 TTL |
 | POST | `/cache/flush` | 清空缓存 |
 | GET | `/inflight` | 在途查询、当前上游、尝试次数 |
-| GET | `/stats` | 计数器（查询、命中、改投、取消、SERVFAIL、超时等） |
+| GET | `/stats` | 计数器（查询、命中、改投、取消、SERVFAIL、超时、上游 TC 未缓存、本端截断等） |
 | GET | `/health` | 存活探针 |
 
-上游控制面（模拟上游）：`PUT /records/{qname}` 配置记录、`POST /delay`
-配置逐域名/全局应答延迟、`GET /counters` 查询统计。
+上游控制面（模拟上游）：`PUT /records/{qname}` 配置记录（`truncate: true`
+让上游按查询方载荷上限返回带 TC 的截断应答，用于验证 TC 不入缓存）、
+`POST /delay` 配置逐域名/全局应答延迟、`GET /counters` 查询统计
+（含 `truncated_sent`、`edns_queries`）。
+
+### EDNS 载荷与截断语义
+
+* 只处理普通 IN 类 UDP A 查询；无 OPT 视为传统 512 字节终端，响应也不带 OPT。
+* 带 OPT 时取 `max(512, 宣告 udp payload)`；宣告低于 512 按 512 处理，响应回 OPT。
+* 缓存里始终是**完整** RRset（OPT 不落缓存）。命中或直发都在出口按当前请求
+  上限重新裁剪：能放下就给完整答复；放不下就保留 question、按整 RR 边界删减并
+  置 TC，返回可解析报文，缓存内容不变。
+* 上游带 TC 的答复可回给当前终端，但不写入缓存、也不会覆盖别的终端先存下的
+  完整答复；不同上限的终端因此命中同一份完整条目，TTL 沿用原到期时间递减。
 
 ## 用 Docker Compose 启动
 
@@ -92,9 +108,9 @@ python3 -m venv .venv
 ## 目录结构
 
 ```
-dns_forwarder/          转发服务（规则、缓存、在途注册表、UDP 服务、FastAPI、入口）
-mock_upstream/          可配置/可延迟的模拟 DNS 上游 + 两份 zone
+dns_forwarder/          转发服务（规则、缓存、EDNS 载荷/截断、在途注册表、UDP 服务、FastAPI、入口）
+mock_upstream/          可配置/可延迟/可截断的模拟 DNS 上游 + 两份 zone
 config/                 初始规则（compose 用容器别名，本地测试用 127.0.0.1）
-tests/integration_test.py  端到端测试（7 组 51 项断言）
+tests/integration_test.py  端到端测试（8 组，含 EDNS 载荷与 TC 缓存隔离）
 docker-compose.yml      forwarder + upstream-a + upstream-b
 ```

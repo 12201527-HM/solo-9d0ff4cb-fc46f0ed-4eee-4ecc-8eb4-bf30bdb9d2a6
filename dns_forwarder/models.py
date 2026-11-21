@@ -125,6 +125,8 @@ class StatsView(BaseModel):
     stale_replies_discarded: int
     servfail_responses: int
     upstream_timeouts: int = 0
+    upstream_tc_not_cached: int = 0
+    truncated_responses: int = 0
     in_flight: int
     cache_entries: int
     upstreams: dict[str, str]

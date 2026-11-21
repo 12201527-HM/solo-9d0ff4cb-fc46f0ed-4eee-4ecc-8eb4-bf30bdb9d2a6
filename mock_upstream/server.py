@@ -25,7 +25,9 @@ from dataclasses import dataclass, field
 
 import uvicorn
 from fastapi import FastAPI, HTTPException
-from dnslib import A, DNSHeader, DNSRecord, QTYPE, RCODE, RR, SOA
+from dnslib import A, DNSHeader, DNSRecord, EDNS0, QTYPE, RCODE, RR, SOA
+
+from dns_forwarder.edns import MIN_UDP_PAYLOAD, is_opt
 
 log = logging.getLogger("mock_upstream")
 
@@ -35,6 +37,10 @@ class RecordSpec:
     kind: str = "A"                     # "A" or "NXDOMAIN"
     ttl: int = 30
     addresses: list[str] = field(default_factory=list)
+    # When true the answer is deliberately truncated (TC=1, only the RRs that
+    # fit the querier's EDNS payload size are kept), simulating an upstream
+    # that cannot deliver the full RRset over UDP.
+    truncate: bool = False
     # NXDOMAIN-only knobs
     zone: str | None = None
     soa_ttl: int = 60
@@ -65,6 +71,8 @@ class MockUpstream:
         self.default_delay = 0.0
         self.queries_received = 0
         self.replies_sent = 0
+        self.truncated_sent = 0
+        self.edns_queries = 0
         self.by_name: dict[str, int] = {}
         self.transport: asyncio.DatagramTransport | None = None
         self._pending: set[asyncio.Task] = set()
@@ -80,6 +88,8 @@ class MockUpstream:
         except Exception:
             log.warning("unparseable query from %s", addr)
             return
+        if any(is_opt(rr) for rr in request.ar):
+            self.edns_queries += 1
         qname = str(request.q.qname).lower()
         self.by_name[qname] = self.by_name.get(qname, 0) + 1
         delay = self.delays.get(qname, self.default_delay)
@@ -102,15 +112,27 @@ class MockUpstream:
         try:
             reply = self.build_reply(request, qname)
             if self.transport is not None:
-                self.transport.sendto(reply.pack(), addr)
+                wire = reply.pack()
+                self.transport.sendto(wire, addr)
                 self.replies_sent += 1
+                if reply.header.tc:
+                    self.truncated_sent += 1
         except Exception:
             log.exception("upstream %s failed building reply for %s",
                           self.upstream_id, qname)
 
+    @staticmethod
+    def _client_payload(request: DNSRecord) -> tuple[bool, int]:
+        """Return (edns_present, effective UDP payload size) for a query."""
+        opt = next((rr for rr in request.ar if is_opt(rr)), None)
+        if opt is None:
+            return False, MIN_UDP_PAYLOAD
+        return True, max(MIN_UDP_PAYLOAD, int(opt.rclass or 0))
+
     def build_reply(self, request: DNSRecord, qname: str) -> DNSRecord:
         header = DNSHeader(id=request.header.id, qr=1, aa=1, ra=1)
         reply = DNSRecord(header=header, q=request.q)
+        edns, payload = self._client_payload(request)
         spec = self._match(qname)
         if spec is None or spec.kind == "NXDOMAIN":
             reply.header.rcode = RCODE.NXDOMAIN
@@ -122,12 +144,24 @@ class MockUpstream:
                     times=(spec.serial, 7200, 3600, 1209600, spec.minimum),
                 )
                 reply.add_auth(RR(zone, QTYPE.SOA, rdata=soa, ttl=spec.soa_ttl))
+            if edns:
+                reply.add_ar(EDNS0(udp_len=payload))
             return reply
 
         for address in spec.addresses:
             reply.add_answer(
                 RR(qname, QTYPE.A, rdata=A(address), ttl=spec.ttl)
             )
+        if edns:
+            reply.add_ar(EDNS0(udp_len=payload))
+
+        if spec.truncate:
+            # Simulate a real resolver truncating to the querier's limit:
+            # drop whole answer RRs from the end, set TC, keep the question.
+            while reply.rr and len(reply.pack()) > payload:
+                reply.rr.pop()
+            reply.auth = []
+            reply.header.tc = 1
         return reply
 
     def _match(self, qname: str) -> RecordSpec | None:
@@ -153,6 +187,8 @@ class MockUpstream:
             "upstream_id": self.upstream_id,
             "queries_received": self.queries_received,
             "replies_sent": self.replies_sent,
+            "truncated_sent": self.truncated_sent,
+            "edns_queries": self.edns_queries,
             "by_name": dict(self.by_name),
             "pending_delayed": len(self._pending),
         }
@@ -200,6 +236,8 @@ def create_control_app(upstream: MockUpstream) -> FastAPI:
     async def reset_counters() -> dict:
         upstream.queries_received = 0
         upstream.replies_sent = 0
+        upstream.truncated_sent = 0
+        upstream.edns_queries = 0
         upstream.by_name.clear()
         return {"status": "ok"}
 
@@ -210,6 +248,7 @@ def create_control_app(upstream: MockUpstream) -> FastAPI:
                 "kind": spec.kind,
                 "ttl": spec.ttl,
                 "addresses": spec.addresses,
+                "truncate": spec.truncate,
                 "include_soa": spec.include_soa,
                 "minimum": spec.minimum,
                 "soa_ttl": spec.soa_ttl,

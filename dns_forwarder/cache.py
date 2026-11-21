@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from dnslib import DNSRecord, RCODE, RR, SOA
 from dnslib.dns import QTYPE
 
+from .edns import is_opt
+
 
 @dataclass
 class CacheEntry:
@@ -58,9 +60,17 @@ class DNSCache:
         return entry
 
     def store(self, reply: DNSRecord, upstream: str, now: float | None = None) -> CacheEntry | None:
-        """Store a reply if it matches the caching policy; return the entry."""
+        """Store a reply if it matches the caching policy; return the entry.
+
+        Only *complete* replies are cached: an upstream answer with the TC bit
+        set is an incomplete view (typically truncated to that query's EDNS
+        size) and must never poison the cache or replace a complete entry that
+        another, larger-buffer client stored first.
+        """
         now = time.monotonic() if now is None else now
         if not reply.questions:
+            return None
+        if reply.header.tc:
             return None
         qname, qtype = self._key(reply)
         rcode = reply.header.rcode
@@ -82,6 +92,10 @@ class DNSCache:
         if ttl <= 0:
             return None
 
+        # Cache the complete message as the upstream sent it. OPT pseudo-records
+        # are not cached: the response builder adds an OPT matching each
+        # requesting client (and omits it entirely for legacy clients).
+        reply.ar = [rr for rr in reply.ar if not is_opt(rr)]
         entry = CacheEntry(
             qname=qname,
             qtype=qtype,

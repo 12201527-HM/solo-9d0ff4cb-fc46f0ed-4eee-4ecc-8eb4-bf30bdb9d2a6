@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from dnslib import DNSRecord, EDNS0, QTYPE, RCODE
 
 from .cache import DNSCache
+from .edns import ClientCapabilities, client_capabilities, fit_to_client
 from .inflight import InflightQuery, InflightRegistry
 from .rules import RuleDiff, RuleStore
 
@@ -42,6 +43,12 @@ class Stats:
     stale_replies_discarded: int = 0
     servfail_responses: int = 0
     upstream_timeouts: int = 0
+    # Upstream answers carrying TC: forwarded to the requesting client but
+    # never written into the cache.
+    upstream_tc_not_cached: int = 0
+    # Responses this forwarder itself had to truncate (TC set here) because the
+    # client's advertised UDP payload could not hold the full answer.
+    truncated_responses: int = 0
 
 
 class _OneShotUDP(asyncio.DatagramProtocol):
@@ -118,11 +125,16 @@ class DNSForwarder:
             self._send_error(request, RCODE.REFUSED, addr)
             return
 
+        # How much this client can receive decides the response size on every
+        # path (cache hit or fresh upstream answer); it never affects what is
+        # stored in the cache.
+        caps = client_capabilities(request)
+
         matcher = self.rules.matcher()
         cached = self.cache.get(qname, qtype)
         if cached is not None:
             self.stats.cache_hits += 1
-            self._send_cached(cached, request.header.id, addr)
+            self._send_cached(cached, request.header.id, addr, caps)
             log.debug("cache hit %s A (%s)", qname, cached.upstream)
             return
 
@@ -134,10 +146,17 @@ class DNSForwarder:
             rule_version=self.rules.version,
             upstream=matcher.match(qname),
         )
-        query.loop_task = asyncio.ensure_future(self._attempt_loop(query, request))
+        query.loop_task = asyncio.ensure_future(
+            self._attempt_loop(query, request, caps)
+        )
 
     # ------------------------------------------------------ per-query loop
-    async def _attempt_loop(self, query: InflightQuery, request: DNSRecord) -> None:
+    async def _attempt_loop(
+        self,
+        query: InflightQuery,
+        request: DNSRecord,
+        caps: ClientCapabilities,
+    ) -> None:
         try:
             while True:
                 matcher = self.rules.matcher()
@@ -182,7 +201,7 @@ class DNSForwarder:
                               query.id, upstream)
                     continue
 
-                self._finalize_reply(query, request, reply, upstream)
+                self._finalize_reply(query, request, reply, upstream, caps)
                 return
         finally:
             self.inflight.remove(query.id)
@@ -237,32 +256,98 @@ class DNSForwarder:
         request: DNSRecord,
         reply: DNSRecord,
         upstream: str,
+        caps: ClientCapabilities,
     ) -> None:
+        """Serve an upstream answer, caching only complete answers.
+
+        An upstream TC answer is forwarded to the client that asked for it
+        (fitted to that client's own payload limit) but is never cached and
+        cannot replace a complete entry another client stored first.
+        """
+        if reply.header.tc:
+            self.stats.upstream_tc_not_cached += 1
+            log.debug(
+                "query#%d upstream %s answered TC; not caching for %s",
+                query.id, upstream, query.qname,
+            )
+            wire, truncated = self._build_response(
+                reply, request.header.id, caps, countdown_from=None
+            )
+            self._record_truncation(truncated)
+            self._send(wire, query.client_addr)
+            return
+
         entry = self.cache.store(reply, upstream)
         if entry is not None:
-            self._send_cached(entry, request.header.id, query.client_addr)
+            # Reuse the single cache-hit path so TTL countdown and client
+            # sizing stay identical regardless of how the entry was reached.
+            self._send_cached(entry, request.header.id, query.client_addr, caps)
         else:
-            reply.header.id = request.header.id
-            self._send(reply.pack(), query.client_addr)
+            # Uncacheable but complete answer (e.g. NODATA, TTL 0): forward as
+            # is, still fitted to the client's payload limit.
+            wire, truncated = self._build_response(
+                reply, request.header.id, caps, countdown_from=None
+            )
+            self._record_truncation(truncated)
+            self._send(wire, query.client_addr)
 
     # ------------------------------------------------------------ responses
-    def _send_cached(self, entry, query_id: int, addr: tuple[str, int]) -> None:
-        record = DNSRecord.parse(entry.raw)
-        elapsed = time.monotonic() - entry.stored_at
-        for section in (record.rr, record.auth, record.ar):
-            for rr in section:
-                # EDNS OPT records carry extended rcode/version in the TTL
-                # field and must not be rewritten.
-                if isinstance(rr.rdata, EDNS0):
-                    continue
-                rr.ttl = max(0, int(rr.ttl - elapsed))
+    def _build_response(
+        self,
+        record: DNSRecord,
+        query_id: int,
+        caps: ClientCapabilities,
+        countdown_from: float | None,
+    ) -> tuple[bytes, bool]:
+        """Build a per-client wire response from a (complete) record.
+
+        ``countdown_from`` is the ``stored_at`` timestamp for cached entries;
+        fresh upstream answers pass ``None`` and keep their original TTLs.
+        """
         record.header.id = query_id
-        self._send(record.pack(), addr)
+        if countdown_from is not None:
+            elapsed = time.monotonic() - countdown_from
+            for section in (record.rr, record.auth, record.ar):
+                for rr in section:
+                    # OPT pseudo-records overload the TTL field with EDNS
+                    # metadata and must never be rewritten.
+                    if isinstance(rr.rdata, EDNS0) or (
+                        getattr(rr.rtype, "qtype", rr.rtype) == QTYPE.OPT
+                    ):
+                        continue
+                    rr.ttl = max(0, int(rr.ttl - elapsed))
+        return fit_to_client(record, caps)
+
+    def _record_truncation(self, truncated: bool) -> None:
+        if truncated:
+            self.stats.truncated_responses += 1
+
+    def _send_cached(
+        self,
+        entry,
+        query_id: int,
+        addr: tuple[str, int],
+        caps: ClientCapabilities,
+    ) -> None:
+        # Every client gets a fresh parse: fitting mutates the record (RR
+        # removal, TC, OPT) while the cached bytes stay complete and untouched.
+        record = DNSRecord.parse(entry.raw)
+        wire, truncated = self._build_response(
+            record, query_id, caps, countdown_from=entry.stored_at
+        )
+        self._record_truncation(truncated)
+        self._send(wire, addr)
 
     def _send_error(self, request: DNSRecord, rcode: int, addr: tuple[str, int]) -> None:
         reply = request.reply()
         reply.header.rcode = rcode
-        self._send(reply.pack(), addr)
+        # Error replies contain no RRs and always fit, but still honour the
+        # client's EDNS posture: echo OPT only when the request carried one.
+        caps = client_capabilities(request)
+        wire, _ = self._build_response(
+            reply, request.header.id, caps, countdown_from=None
+        )
+        self._send(wire, addr)
 
     # --------------------------------------------------------- rule changes
     def apply_diff(self, diff: RuleDiff) -> dict:

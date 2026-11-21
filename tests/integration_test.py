@@ -20,7 +20,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from dnslib import DNSRecord, QTYPE, RCODE
+from dnslib import DNSRecord, EDNS0, QTYPE, RCODE
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -31,6 +31,8 @@ A_DNS, A_HTTP = 15301, 18090
 B_DNS, B_HTTP = 15302, 18091
 BLACKHOLE = "127.0.0.1:1"
 UPSTREAM_TIMEOUT = 1.5
+
+OPT_QTYPE = 41  # QTYPE.OPT numeric value
 
 PASSED: list[str] = []
 FAILED: list[str] = []
@@ -47,8 +49,10 @@ def check(name: str, condition: bool, detail: str = "") -> None:
 
 # -------------------------------------------------------------------- helpers
 def dns_query(qname: str, server: str = "127.0.0.1", port: int = DNS_PORT,
-              timeout: float = 4.0) -> DNSRecord:
+              timeout: float = 4.0, udp_len: int | None = None) -> DNSRecord:
     query = DNSRecord.question(qname, qtype="A")
+    if udp_len is not None:
+        query.add_ar(EDNS0(udp_len=udp_len))
     packet = query.pack()
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.settimeout(timeout)
@@ -58,6 +62,19 @@ def dns_query(qname: str, server: str = "127.0.0.1", port: int = DNS_PORT,
     finally:
         sock.close()
     return DNSRecord.parse(data)
+
+
+def answer_count(reply: DNSRecord) -> int:
+    return sum(1 for rr in reply.rr
+               if getattr(rr.rtype, "qtype", rr.rtype) == QTYPE.A)
+
+
+def has_edns_opt(reply: DNSRecord) -> bool:
+    return any(getattr(rr.rtype, "qtype", rr.rtype) == OPT_QTYPE for rr in reply.ar)
+
+
+def wire_size(reply: DNSRecord) -> int:
+    return len(reply.pack())
 
 
 def http(method: str, url: str, body: dict | None = None,
@@ -502,6 +519,146 @@ def test_interleaved_updates_and_queries() -> None:
           and upstream_counters(B_HTTP)["queries_received"] > 0)
 
 
+def test_edns_payload_and_tc_caching() -> None:
+    print("\n[T8] EDNS payload sizing, TC responses and TC-cache isolation")
+    rules_replace(f"127.0.0.1:{A_DNS}", [
+        {"suffix": "lab.example.com", "upstream": f"127.0.0.1:{A_DNS}"},
+    ])
+    http("POST", f"127.0.0.1:{HTTP_PORT}/cache/flush")
+    http("POST", f"127.0.0.1:{A_HTTP}/counters/reset")
+    http("POST", f"127.0.0.1:{B_HTTP}/counters/reset")
+    many = "many.lab.example.com."
+    many_tc = "many-tc.lab.example.com."
+
+    # ---- 8.1 legacy (no EDNS) small client first: TC answer, full RRset cached
+    legacy = dns_query(many)
+    check("legacy client gets a parseable TC response",
+          legacy.header.tc == 1 and legacy.header.rcode == RCODE.NOERROR
+          and answer_count(legacy) > 0)
+    check("legacy response stays within 512 bytes and carries no OPT",
+          wire_size(legacy) <= 512 and not has_edns_opt(legacy),
+          f"size={wire_size(legacy)} opt={has_edns_opt(legacy)}")
+    _, cache = http("GET", f"127.0.0.1:{HTTP_PORT}/cache")
+    entry = next((e for e in cache if e["qname"] == many), None)
+    check("the truncated response was still cached as one complete entry",
+          entry is not None and entry["rcode"] == "NOERROR", json.dumps(cache))
+
+    # ---- 8.2 large-buffer EDNS client then hits the same full cache entry
+    before = upstream_counters(A_HTTP)["by_name"].get(many, 0)
+    big = dns_query(many, udp_len=1400)
+    after = upstream_counters(A_HTTP)["by_name"].get(many, 0)
+    check("large EDNS client gets every RR without TC",
+          big.header.tc == 0 and answer_count(big) == 30,
+          f"tc={big.header.tc} n={answer_count(big)}")
+    check("large EDNS response carries OPT and fits the advertised size",
+          has_edns_opt(big) and wire_size(big) <= 1400,
+          f"size={wire_size(big)}")
+    check("large client was served from the shared cache (no new upstream query)",
+          before == after, f"before={before} after={after}")
+
+    # ---- 8.3 different limits share one entry; sub-512 declaration clamps to 512
+    mid = dns_query(many, udp_len=1024)
+    check("EDNS client advertising 1024 also gets the full RRset",
+          mid.header.tc == 0 and answer_count(mid) == 30 and has_edns_opt(mid))
+    tiny = dns_query(many, udp_len=256)
+    check("advertised size below 512 is treated as 512 (parseable TC, OPT kept)",
+          tiny.header.tc == 1 and wire_size(tiny) <= 512 and has_edns_opt(tiny),
+          f"size={wire_size(tiny)} tc={tiny.header.tc}")
+    _, cache = http("GET", f"127.0.0.1:{HTTP_PORT}/cache")
+    check("all clients share exactly one complete cache entry",
+          [e["qname"] for e in cache].count(many) == 1)
+
+    # ---- 8.4 TTL keeps counting down from the original storage time
+    ttl_big = min_answer_ttl(big)
+    time.sleep(1.1)
+    again = dns_query(many, udp_len=1400)
+    check("cached TTL counts down on later hits",
+          min_answer_ttl(again) < ttl_big,
+          f"{min_answer_ttl(again)} vs {ttl_big}")
+
+    # ---- 8.5 reverse order: full answer cached first, legacy client gets TC
+    http("POST", f"127.0.0.1:{HTTP_PORT}/cache/flush")
+    first = dns_query(many, udp_len=1400)
+    check("EDNS-first query caches the full RRset",
+          first.header.tc == 0 and answer_count(first) == 30)
+    legacy2 = dns_query(many)
+    check("legacy client afterwards gets TC, not an oversize datagram",
+          legacy2.header.tc == 1 and wire_size(legacy2) <= 512
+          and not has_edns_opt(legacy2),
+          f"size={wire_size(legacy2)}")
+    _, cache = http("GET", f"127.0.0.1:{HTTP_PORT}/cache")
+    check("cached record itself stays complete after serving a TC response",
+          [e["qname"] for e in cache].count(many) == 1)
+    full_again = dns_query(many, udp_len=1400)
+    check("full RRset still available from cache after truncating for legacy",
+          full_again.header.tc == 0 and answer_count(full_again) == 30)
+
+    # ---- 8.6 upstream TC answers are forwarded but never cached
+    http("POST", f"127.0.0.1:{HTTP_PORT}/cache/flush")
+    tc_legacy = dns_query(many_tc)
+    check("upstream TC answer reaches the legacy client as TC",
+          tc_legacy.header.tc == 1 and wire_size(tc_legacy) <= 512
+          and not has_edns_opt(tc_legacy))
+    _, cache = http("GET", f"127.0.0.1:{HTTP_PORT}/cache")
+    check("upstream TC answer is not cached",
+          all(e["qname"] != many_tc for e in cache), json.dumps(cache))
+    check("upstream_tc_not_cached stat increments",
+          stats()["upstream_tc_not_cached"] >= 1)
+    q_before = upstream_counters(A_HTTP)["by_name"].get(many_tc, 0)
+    tc_big = dns_query(many_tc, udp_len=1232)
+    q_after = upstream_counters(A_HTTP)["by_name"].get(many_tc, 0)
+    check("EDNS client on a TC-only name is re-queried upstream and still gets TC",
+          tc_big.header.tc == 1 and wire_size(tc_big) <= 1232
+          and has_edns_opt(tc_big) and q_after == q_before + 1,
+          f"{q_before}->{q_after} size={wire_size(tc_big)}")
+    _, cache = http("GET", f"127.0.0.1:{HTTP_PORT}/cache")
+    check("repeated upstream TC answers still do not enter the cache",
+          all(e["qname"] != many_tc for e in cache))
+    check("mock upstream reports truncated replies and EDNS queries",
+          upstream_counters(A_HTTP)["truncated_sent"] >= 2
+          and upstream_counters(A_HTTP)["edns_queries"] >= 2,
+          json.dumps(upstream_counters(A_HTTP)))
+
+    # ---- 8.7 interleaved legacy/EDNS clients never corrupt each other
+    http("POST", f"127.0.0.1:{HTTP_PORT}/cache/flush")
+    http("POST", f"127.0.0.1:{A_HTTP}/counters/reset")
+    results: list[tuple[str, DNSRecord]] = []
+    # alternate client capabilities against the same name
+    for i in range(6):
+        if i % 2 == 0:
+            results.append(("legacy", dns_query(many)))
+        else:
+            results.append(("legacy-256", dns_query(many, udp_len=256)))
+    edns_full = dns_query(many, udp_len=1400)
+    check("interleaved small clients all receive parseable TC within their limit",
+          all(r.header.tc == 1 and wire_size(r) <= 512 for _, r in results))
+    check("no OPT ever appears on a no-EDNS request, OPT always on EDNS",
+          all(has_edns_opt(r) == (kind != "legacy") for kind, r in results))
+    check("after interleaving, the large client still gets the complete RRset",
+          edns_full.header.tc == 0 and answer_count(edns_full) == 30)
+    _, cache = http("GET", f"127.0.0.1:{HTTP_PORT}/cache")
+    check("interleaving produced exactly one complete cache entry",
+          [e["qname"] for e in cache].count(many) == 1)
+    check("only the first interleaved query reached the upstream",
+          upstream_counters(A_HTTP)["by_name"].get(many) == 1,
+          json.dumps(upstream_counters(A_HTTP)["by_name"]))
+
+    # ---- 8.8 rule-change invalidation still applies to the shared entry
+    effect = rules_replace(f"127.0.0.1:{A_DNS}", [
+        {"suffix": many, "upstream": f"127.0.0.1:{B_DNS}"},
+        {"suffix": "lab.example.com", "upstream": f"127.0.0.1:{A_DNS}"},
+    ])
+    check("rule move still evicts the cached entry",
+          effect["cache_evicted"] >= 1, json.dumps(effect))
+    moved = dns_query(many, udp_len=1400)
+    check("moved name answers from upstream B with B's addresses",
+          moved.header.tc == 0 and answer_count(moved) == 30
+          and str(moved.rr[0].rdata).startswith("10.20."),
+          str(moved.rr[0].rdata))
+    check("B received the redirected EDNS query",
+          upstream_counters(B_HTTP)["by_name"].get(many) == 1)
+
+
 def main() -> int:
     procs = start_processes()
     try:
@@ -521,6 +678,7 @@ def main() -> int:
         test_servfail_on_upstream_failure()
         test_api_validation()
         test_interleaved_updates_and_queries()
+        test_edns_payload_and_tc_caching()
     finally:
         stop_processes(procs)
 

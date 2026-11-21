@@ -10,6 +10,7 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY dns_forwarder /app/dns_forwarder
 COPY mock_upstream /app/mock_upstream
+COPY config /app/config
 
 # Role is selected by the compose command:
 #   dns_forwarder.main      -> forwarding service (UDP 5300 + HTTP 8080)
